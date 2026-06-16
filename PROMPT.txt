@@ -1,0 +1,29 @@
+想用 Node.js 标准库（不用第三方 npm 包）写一个 TCP 端口转发工具，类似 nc 那种但更稳定一点，主要用于本地开发场景比如把本地某个端口暴露给内网其他机器、把内网数据库的端口转到本地开发机、临时搭建一个端口跳板这种。
+
+工具的用法：tcpfwd --listen 8080 --target 192.168.1.100:3306 这是把本地的 8080 端口收到的连接全部转发到 192.168.1.100 的 3306 端口（数据库）。tcpfwd --config rules.json 一次性启动多个转发规则。tcpfwd --list 显示当前活跃的连接数、累计流量、最近一次错误。
+
+多规则配置：rules.json 是个数组，每条规则有 name（人类可读的名字）、listen_addr（本地监听地址 0.0.0.0:8080）、target_addr（远端目标 192.168.1.100:3306）、max_connections（并发连接上限）、idle_timeout（空闲连接超时）、enabled（是否启用）。每条规则可以独立启停，运行时改 JSON 文件不用重启进程就能感知到（监听文件 mtime）。
+
+连接处理流程：服务启动时给每条 enabled 规则开一个 ServerSocket 监听 listen_addr。新连接到达时 accept 一个 client socket，然后异步跟 target 创建一个 outbound socket。client 到 outbound、outbound 到 client 两个方向各开一个 pipe 用 stream.pipe 互相转发数据。任意一边断开或者出错就把两边的 socket 都关掉释放资源。
+
+连接超时跟空闲回收：如果一条转发连接在 X 秒（比如 60 秒）内没有任何数据传输（双向都算），就主动断开这条连接释放 socket 句柄。这个 idle timeout 是滑动窗口计算的——每次有数据流动就重置计时器。连接的总寿命也有上限（默认 24 小时）避免某条连接挂死。
+
+并发连接数：每条规则单独计数。当前的 active 连接数达到 max_connections 时新连接应该排队等待一会儿（accept 不阻塞 listen 队列）还是直接拒绝看配置（reject_immediately: true/false）。排队模式下排队超过 5 秒还没资源就返回客户端 connection refused。
+
+流量统计：每个规则独立统计 bytes_in（从 client 收到再转发到 outbound 的字节数）、bytes_out（从 outbound 收到再转发到 client 的字节数）、connections_total（累计连接数）、connections_active（当前活跃连接数）、connections_failed（失败的连接数，失败原因可能是 target 不可达）。这些指标在 --list 命令下展示，也能通过 HTTP 管理接口（默认 127.0.0.1:9090）以 JSON 形式暴露方便 Prometheus 或者其他监控工具抓取。
+
+错误处理跟日志：连接建立失败、读写错误、超时断开这些都要记录日志。日志格式 JSON 一行一条带时间戳、rule_name、connection_id、event 字段。日志级别可通过环境变量控制（LOG_LEVEL=info/debug/warn/error）。重要事件（监听失败、目标不可达持续 N 次）要走 stderr 让人能立即看到。
+
+安全：默认监听 0.0.0.0 方便从其他机器连过来但有安全风险，配置里 allow_from 可以限制只有特定 IP 来源的连接才接受（CIDR 形式）。管理 HTTP 接口默认只 bind 127.0.0.1 不要暴露到 0.0.0.0。
+
+优雅关闭：收到 SIGTERM 的时候停止接收新连接、关闭所有 active 连接、输出最终统计信息、退出。如果 active 连接有正在传输的数据要给个 5 秒宽限时间传输完再硬关。
+
+坑点提示：Stream.pipe 不会自动处理半关闭，要监听 'end' 事件主动 end 另一边 socket。Node 的 net.Socket 在远端先关的时候 'end' 事件触发而不是 'close'，区分清楚。target_addr 解析要用 net 模块自带的判断（IP 还是域名）决定走 connect 还是 lookup 异步。
+
+性能跟吞吐量的考虑。Node 的事件循环单线程处理成千上万并发连接理论上没问题（每个连接是轻量的 socket 对象 + 一些事件监听），但实际上一台机器能 hold 住的并发连接数受限于文件描述符上限（ulimit -n）、内存（每条连接几 KB）、网络带宽。如果规则配的是 max_connections: 10000 那文件描述符上限可能要调到 65535 才够。服务启动时检查 ulimit 给个警告。
+
+健康检查。HTTP 管理接口里加一个 /health 路径返回 200 OK 表示服务在跑。可以加个 /ready 表示依赖的远端目标是否可达（探测一下 listen_addr 跟 target_addr 之间的连通性）。监控服务（k8s、Consul 之类）会定期 ping 这两个路径。
+
+重试机制。target 端连不上的时候（ECONNREFUSED）有几种策略：快速失败返回客户端、或者后台重连（重连成功之前已建立的 client 端 socket 应该排队等还是立即拒绝）。默认建议快速失败，重试交给上游。配置 retry: { attempts: 3, backoff: "exponential" } 这种形式的策略可以支持高级用户。
+
+连接的双方断开的对称性。如果 client 先关了 socket，outbound 这边要把对应 outbound socket 也关掉（用 stream 的 'end' 事件触发 end() 调用）。如果 outbound 先断了（target 服务挂了），client 那边要收到通知（写一个 EOF 或者直接关 socket）。单向关闭留下半死的连接是常见的 bug。

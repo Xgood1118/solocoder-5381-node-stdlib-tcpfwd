@@ -1,0 +1,16 @@
+{
+  "name": "tcpfwd",
+  "version": "1.0.0",
+  "description": "TCP port forwarding tool using Node.js standard library only",
+  "main": "index.js",
+  "bin": {
+    "tcpfwd": "./bin/tcpfwd.js"
+  },
+  "scripts": {
+    "start": "node bin/tcpfwd.js"
+  },
+  "engines": {
+    "node": ">=14.0.0"
+  },
+  "license": "MIT"
+}

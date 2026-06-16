@@ -1,0 +1,23 @@
+[
+  {
+    "name": "test-echo",
+    "listen_addr": "127.0.0.1:8080",
+    "target_addr": "127.0.0.1:9999",
+    "max_connections": 10,
+    "idle_timeout": 30,
+    "max_lifetime": 3600,
+    "enabled": true,
+    "reject_immediately": false,
+    "queue_timeout": 5
+  },
+  {
+    "name": "test-echo-2",
+    "listen_addr": "127.0.0.1:8081",
+    "target_addr": "127.0.0.1:9998",
+    "max_connections": 10,
+    "idle_timeout": 30,
+    "max_lifetime": 3600,
+    "enabled": true,
+    "reject_immediately": true
+  }
+]
